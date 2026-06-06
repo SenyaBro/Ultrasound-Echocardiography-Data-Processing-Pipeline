@@ -1,6 +1,7 @@
 import pandas as pd
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+from tqdm import tqdm
 
 from src.constants import TARGET_COLUMNS
 from src.pairing import create_pairing_manifest
@@ -8,6 +9,7 @@ from src.scanner import scan_data_directory
 from src.xlsx_extractor import parse_xlsx_file
 from src.png_extractor import parse_png_file
 from src.models import PngData, XlsxData
+
 
 
 def calculate_completeness_score(row: pd.Series, score_fields: List[str]) -> int:
@@ -84,11 +86,12 @@ def main():
     processed_count = 0
     failed_count = 0
 
-    for pair in manifest.paired:
+    for pair in tqdm(manifest.paired, desc="Обработка пар (XLSX + PNG)"):
         current_row_data = {col: None for col in template_columns}
         current_row_data["_study_id"] = pair.study_id  # Временное поле для отладки
         current_row_data["_xlsx_path"] = str(pair.xlsx_path)
         current_row_data["_png_path"] = str(pair.png_path)
+
 
         xlsx_data: Optional[XlsxData] = None
         png_data: Optional[PngData] = None

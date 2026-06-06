@@ -119,7 +119,9 @@ def parse_png_file(path: Path) -> Tuple[PngData, Dict[str, str]]:
     Извлекает структурированные данные из одного PNG-файла отчета.
 
     Открывает изображение, нарезает его на области согласно LAYOUT,
-    распознает текст в каждой области и нормализует его.
+    последовательно предобрабатывает каждую область, склеивает их в
+    единый вертикальный холст, отправляет в PaddleOCR в один проход
+    и сопоставляет распознанный текст с полями на основе координат.
 
     Args:
         path: Путь к PNG-файлу.
@@ -135,9 +137,14 @@ def parse_png_file(path: Path) -> Tuple[PngData, Dict[str, str]]:
     image = Image.open(path)
     img_width, img_height = image.size
 
-    raw_data: Dict[str, str] = {}
+    fields_order = ["name", "was_born", "time", "hr", "ef", "edv", "esv"]
+    processed_crops = []
+    field_y_ranges = {}
+    y_offset = 0
+    spacing = 30
 
-    for region_name, bbox in LAYOUT.items():
+    for field in fields_order:
+        bbox = LAYOUT[field]
         # Пересчет относительных координат в абсолютные
         abs_box = (
             int(bbox.x1 * img_width),
@@ -149,30 +156,59 @@ def parse_png_file(path: Path) -> Tuple[PngData, Dict[str, str]]:
 
         # Применяем соответствующую стратегию предобработки
         processed_crop: Image.Image
-
-        if region_name in ["was_born", "name"]:
+        if field in ["was_born", "name"]:
             processed_crop = _preprocess_for_name(cropped_image)
-        elif region_name in ["hr", "ef", "edv", "esv"]:
-            processed_crop = _preprocess_for_numeric(cropped_image)
-        else:  # time
+        else:
             processed_crop = _preprocess_for_numeric(cropped_image)
 
-        try:
-            reader = _get_ocr_reader()
-            img_np = np.array(processed_crop.convert("RGB"))
-            result = reader.ocr(img_np)
-            
-            text_parts = []
-            if result and isinstance(result, list) and len(result) > 0:
-                res_dict = result[0]
-                if isinstance(res_dict, dict) and 'rec_texts' in res_dict:
-                    text_parts = res_dict['rec_texts']
-            text = " ".join(text_parts)
-            raw_data[region_name] = text
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            raw_data[region_name] = ""
+        # Превращаем в RGB для единообразия и вставки на цветной холст
+        processed_crop = processed_crop.convert("RGB")
+        processed_crops.append(processed_crop)
+
+        w_crop, h_crop = processed_crop.size
+        field_y_ranges[field] = (y_offset, y_offset + h_crop)
+        y_offset += h_crop + spacing
+
+    # Создаем холст для вертикального склеивания
+    max_w = max(crop.size[0] for crop in processed_crops)
+    canvas_h = y_offset - spacing
+    canvas = Image.new("RGB", (max_w, canvas_h), "white")
+
+    y_pos = 0
+    for crop in processed_crops:
+        canvas.paste(crop, (0, y_pos))
+        y_pos += crop.size[1] + spacing
+
+    raw_data: Dict[str, str] = {f: "" for f in fields_order}
+    field_texts = {f: [] for f in fields_order}
+
+    try:
+        reader = _get_ocr_reader()
+        canvas_np = np.array(canvas)
+        result = reader.ocr(canvas_np)
+
+        if result and isinstance(result, list) and len(result) > 0:
+            res_dict = result[0]
+            rec_texts = res_dict.get('rec_texts', [])
+            dt_polys = res_dict.get('dt_polys', [])
+
+            for text, poly in zip(rec_texts, dt_polys):
+                # poly - это список/массив точек: [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]
+                # Находим вертикальный центр бокса
+                ys = [pt[1] for pt in poly]
+                y_center = sum(ys) / len(ys)
+
+                # Ищем, в диапазон какого поля попадает y_center
+                for field, (ystart, yend) in field_y_ranges.items():
+                    if ystart <= y_center <= yend:
+                        field_texts[field].append(text)
+                        break
+
+            for field in fields_order:
+                raw_data[field] = " ".join(field_texts[field])
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
 
     # Нормализация и сборка итогового объекта
     normalized_data = PngData(
