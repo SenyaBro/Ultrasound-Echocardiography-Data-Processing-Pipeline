@@ -10,7 +10,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageOps
 
-# --- Инициализация PaddleOCR ---
+# --- Инициализация TextRecognition (без детектора) ---
 _OCR_READER = None
 
 def _get_ocr_reader():
@@ -18,9 +18,10 @@ def _get_ocr_reader():
     if _OCR_READER is None:
         import paddle
         paddle.set_flags({'FLAGS_use_onednn': False})
-        from paddleocr import PaddleOCR
-        # Инициализация PaddleOCR для CPU без вывода лишних логов
-        _OCR_READER = PaddleOCR(lang='ru')
+        from paddleocr import TextRecognition
+        # Инициализируем только TextRecognition модель распознавания текста (без детектора)
+        # Это значительно ускоряет работу и повышает стабильность на CPU
+        _OCR_READER = TextRecognition(model_name="eslav_PP-OCRv5_mobile_rec")
     return _OCR_READER
 # ------------------------------
 
@@ -50,6 +51,19 @@ def _preprocess_for_name(image: Image.Image) -> Image.Image:
     padded_img = ImageOps.expand(upscaled_img, border=15, fill="white")
     gray_img = padded_img.convert("L")
     return gray_img.point(lambda x: 0 if x < 150 else 255, "1")
+
+
+def _get_tight_crop(img: Image.Image) -> Image.Image:
+    """Обрезает белые поля вокруг текста, оставляя только значащие пиксели, для нормального aspect ratio."""
+    gray = img.convert("L")
+    # Инвертируем, чтобы фон стал черным (0), а текст белым (>0) для getbbox
+    inverted = ImageOps.invert(gray)
+    bbox = inverted.getbbox()
+    if bbox:
+        tight = img.crop(bbox)
+        # Добавляем небольшие белые поля по бокам, чтобы OCR лучше видел крайние буквы
+        return ImageOps.expand(tight, border=8, fill="white")
+    return img
 
 
 # --- Вспомогательные функции для нормализации ---
@@ -119,9 +133,8 @@ def parse_png_file(path: Path) -> Tuple[PngData, Dict[str, str]]:
     Извлекает структурированные данные из одного PNG-файла отчета.
 
     Открывает изображение, нарезает его на области согласно LAYOUT,
-    последовательно предобрабатывает каждую область, склеивает их в
-    единый вертикальный холст, отправляет в PaddleOCR в один проход
-    и сопоставляет распознанный текст с полями на основе координат.
+    вызывает прямую модель распознавания текста (TextRecognition) для
+    каждой области (разрезая двухстрочное поле времени пополам) и нормализует результаты.
 
     Args:
         path: Путь к PNG-файлу.
@@ -138,74 +151,55 @@ def parse_png_file(path: Path) -> Tuple[PngData, Dict[str, str]]:
     img_width, img_height = image.size
 
     fields_order = ["name", "was_born", "time", "hr", "ef", "edv", "esv"]
-    processed_crops = []
-    field_y_ranges = {}
-    y_offset = 0
-    spacing = 30
-
-    for field in fields_order:
-        bbox = LAYOUT[field]
-        # Пересчет относительных координат в абсолютные
-        abs_box = (
-            int(bbox.x1 * img_width),
-            int(bbox.y1 * img_height),
-            int(bbox.x2 * img_width),
-            int(bbox.y2 * img_height),
-        )
-        cropped_image = image.crop(abs_box)
-
-        # Применяем соответствующую стратегию предобработки
-        processed_crop: Image.Image
-        if field in ["was_born", "name"]:
-            processed_crop = _preprocess_for_name(cropped_image)
-        else:
-            processed_crop = _preprocess_for_numeric(cropped_image)
-
-        # Превращаем в RGB для единообразия и вставки на цветной холст
-        processed_crop = processed_crop.convert("RGB")
-        processed_crops.append(processed_crop)
-
-        w_crop, h_crop = processed_crop.size
-        field_y_ranges[field] = (y_offset, y_offset + h_crop)
-        y_offset += h_crop + spacing
-
-    # Создаем холст для вертикального склеивания
-    max_w = max(crop.size[0] for crop in processed_crops)
-    canvas_h = y_offset - spacing
-    canvas = Image.new("RGB", (max_w, canvas_h), "white")
-
-    y_pos = 0
-    for crop in processed_crops:
-        canvas.paste(crop, (0, y_pos))
-        y_pos += crop.size[1] + spacing
-
     raw_data: Dict[str, str] = {f: "" for f in fields_order}
-    field_texts = {f: [] for f in fields_order}
 
     try:
         reader = _get_ocr_reader()
-        canvas_np = np.array(canvas)
-        result = reader.ocr(canvas_np)
 
-        if result and isinstance(result, list) and len(result) > 0:
-            res_dict = result[0]
-            rec_texts = res_dict.get('rec_texts', [])
-            dt_polys = res_dict.get('dt_polys', [])
+        for field in fields_order:
+            bbox = LAYOUT[field]
+            x1 = int(bbox.x1 * img_width)
+            y1 = int(bbox.y1 * img_height)
+            x2 = int(bbox.x2 * img_width)
+            y2 = int(bbox.y2 * img_height)
 
-            for text, poly in zip(rec_texts, dt_polys):
-                # poly - это список/массив точек: [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]
-                # Находим вертикальный центр бокса
-                ys = [pt[1] for pt in poly]
-                y_center = sum(ys) / len(ys)
+            if field == "time":
+                # Поле времени содержит две строки: дата сверху и время снизу
+                # Разрезаем его строго пополам по высоте для стабильного посимвольного распознавания
+                y_mid = y1 + (y2 - y1) // 2
+                
+                crop_date = image.crop((x1, y1, x2, y_mid))
+                crop_clock = image.crop((x1, y_mid, x2, y2))
+                
+                proc_date = _preprocess_for_numeric(crop_date)
+                proc_clock = _preprocess_for_numeric(crop_clock)
+                
+                tight_date = _get_tight_crop(proc_date)
+                tight_clock = _get_tight_crop(proc_clock)
+                
+                np_date = np.array(tight_date.convert("RGB"))
+                np_clock = np.array(tight_clock.convert("RGB"))
+                
+                res_date = list(reader.predict(np_date))
+                res_clock = list(reader.predict(np_clock))
+                
+                txt_date = res_date[0]['rec_text'] if res_date else ""
+                txt_clock = res_clock[0]['rec_text'] if res_clock else ""
+                raw_data[field] = f"{txt_date} {txt_clock}".strip()
+            else:
+                cropped_image = image.crop((x1, y1, x2, y2))
 
-                # Ищем, в диапазон какого поля попадает y_center
-                for field, (ystart, yend) in field_y_ranges.items():
-                    if ystart <= y_center <= yend:
-                        field_texts[field].append(text)
-                        break
+                if field in ["was_born", "name"]:
+                    processed_crop = _preprocess_for_name(cropped_image)
+                else:
+                    processed_crop = _preprocess_for_numeric(cropped_image)
 
-            for field in fields_order:
-                raw_data[field] = " ".join(field_texts[field])
+                tight_crop = _get_tight_crop(processed_crop)
+                img_np = np.array(tight_crop.convert("RGB"))
+                
+                res = list(reader.predict(img_np))
+                raw_data[field] = res[0]['rec_text'] if res else ""
+
     except Exception as e:
         import traceback
         traceback.print_exc()
