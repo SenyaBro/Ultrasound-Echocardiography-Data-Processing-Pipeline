@@ -1,0 +1,6 @@
+pandas
+openpyxl
+pillow
+pydantic>=2.0
+paddlepaddle
+paddleocr

@@ -1,0 +1,35 @@
+# Виртуальное окружение
+.venv/
+venv/
+ENV/
+
+# Кэш Python и компиляции
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Исходные медицинские данные пациентов (Конфиденциально!)
+data/
+debug_crops/
+
+# Выходные файлы отчетов и датасеты
+final_dataset_raw.csv
+final_dataset_dedup.csv
+duplicates_review.csv
+output/
+
+# Локальные кэши моделей глубокого обучения
+.paddlex/
+.paddleocr/
+
+# Настройки сред разработки и редакторов
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
